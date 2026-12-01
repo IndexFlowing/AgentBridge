@@ -51,7 +51,20 @@ pub struct TaskService {
 
 impl TaskService {
     pub fn new(hub: Arc<ProjectHub>, storage: Arc<Storage>) -> Self {
-        Self { hub, storage }
+        let service = Self { hub, storage };
+        let _ = service.reconcile_all();
+        service
+    }
+
+    /// 扫描并安全收敛所有已配置项目中遗留的非终态任务 (Zombie Tasks)
+    pub fn reconcile_all(&self) -> Result<usize, TaskServiceError> {
+        let mut total = 0;
+        for name in self.hub.names() {
+            if let Some(project) = self.hub.get(&name) {
+                total += project.runtime.reconcile()?;
+            }
+        }
+        Ok(total)
     }
 
     fn project(&self, name: &str) -> Result<ProjectHandle, TaskServiceError> {

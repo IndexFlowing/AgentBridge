@@ -20,10 +20,8 @@ pub use discovery::{
     scan_executor,
 };
 pub use opencode::{validate_executor_type, OpenCodeExecutor};
-pub use output::{extract_tests_excerpt, run_spawned, strip_reasoning};
-pub use process::{
-    find_executable, kill_process_tree, parse_command, process_is_alive, spawn_cli,
-};
+pub use output::{extract_tests_excerpt, parse_antigravity_result, run_spawned, strip_reasoning};
+pub use process::{find_executable, kill_process_tree, parse_command, process_is_alive, spawn_cli};
 pub use proxy::test_proxy;
 pub use service::{ExecutorService, ExecutorServiceError};
 
@@ -39,9 +37,13 @@ pub enum ExecutorError {
          Install it and ensure the executable is available."
     )]
     NotInstalled(String),
-    #[error("executor type `{0}` is not allowed (allowlist: opencode, antigravity, codex, claude)")]
+    #[error(
+        "executor type `{0}` is not allowed (allowlist: opencode, antigravity, codex, claude)"
+    )]
     TypeNotAllowed(String),
-    #[error("executor type `{0}` is not implemented; AgentBridge supports opencode and antigravity")]
+    #[error(
+        "executor type `{0}` is not implemented; AgentBridge supports opencode and antigravity"
+    )]
     TypeNotImplemented(String),
     #[error("executor `{0}` was not found in the registry")]
     NotFound(String),

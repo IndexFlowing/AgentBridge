@@ -21,7 +21,10 @@ use agentbridge::workspace::Workspace;
 
 mod common;
 
-fn antigravity_definition(command: impl Into<PathBuf>, proxy_id: Option<&str>) -> ExecutorDefinition {
+fn antigravity_definition(
+    command: impl Into<PathBuf>,
+    proxy_id: Option<&str>,
+) -> ExecutorDefinition {
     ExecutorDefinition {
         id: "builtin-antigravity".into(),
         name: "Antigravity".into(),
@@ -111,19 +114,49 @@ fn antigravity_argv_uses_full_multi_character_tokens() {
     assert_eq!(
         args,
         [
-            "--dangerously-skip-permissions",
+            "--output-format",
+            "json",
             "-p",
             "Read PLAN and implement it"
         ],
-        "argv must match the real `agy --dangerously-skip-permissions -p <prompt>` form"
+        "argv must request the real agy headless JSON output contract"
     );
+    assert!(args.contains(&"--output-format"));
+    assert!(args.contains(&"json"));
     assert!(
-        args.iter().all(|arg| arg.chars().count() > 1),
-        "no argument may be a single character: {args:?}"
+        !args.contains(&"--dangerously-skip-permissions"),
+        "permission bypass must require explicit user configuration"
     );
     assert!(
         !args.iter().any(|arg| arg.starts_with("-cli")),
         "the invalid -cli flag must never be passed: {args:?}"
+    );
+}
+
+#[test]
+fn explicit_permission_override_remains_configurable() {
+    let executor = AntigravityExecutor::new(
+        "builtin-antigravity",
+        "Antigravity",
+        "agy --dangerously-skip-permissions",
+        ExecutorMode::Silent,
+    )
+    .unwrap();
+    assert_eq!(executor.extra_args(), ["--dangerously-skip-permissions"]);
+}
+
+#[test]
+fn antigravity_argv_deduplicates_output_format_and_print() {
+    let executor = AntigravityExecutor::new(
+        "builtin-antigravity",
+        "Antigravity",
+        "agy --output-format json -p preset_prompt",
+        ExecutorMode::Silent,
+    )
+    .unwrap();
+    assert_eq!(
+        executor.extra_args(),
+        &["--output-format", "json", "-p", "preset_prompt"]
     );
 }
 
@@ -159,9 +192,13 @@ fn antigravity_argv_requests_non_interactive_print_mode() {
 
 #[test]
 fn antigravity_command_stays_a_single_token() {
-    let executor =
-        AntigravityExecutor::new("builtin-antigravity", "Antigravity", "agy", ExecutorMode::Silent)
-            .unwrap();
+    let executor = AntigravityExecutor::new(
+        "builtin-antigravity",
+        "Antigravity",
+        "agy",
+        ExecutorMode::Silent,
+    )
+    .unwrap();
     assert_eq!(executor.command(), "agy");
     assert_eq!(executor.program(), "agy");
     assert!(executor.extra_args().is_empty());
@@ -178,8 +215,7 @@ fn parse_command_never_splits_into_characters() {
     );
 
     // Windows path with spaces remains one program token.
-    let (program, args) =
-        parse_command(r#""C:\Program Files\agy\agy.exe" -p"#).unwrap();
+    let (program, args) = parse_command(r#""C:\Program Files\agy\agy.exe" -p"#).unwrap();
     assert_eq!(program, r"C:\Program Files\agy\agy.exe");
     assert_eq!(args, ["-p"]);
 }
@@ -195,12 +231,10 @@ fn antigravity_executor_keeps_program_and_arguments_separate() {
     .unwrap();
     assert_eq!(executor.program(), r"C:\Program Files\agy\agy.exe");
     assert_eq!(executor.extra_args(), ["--verbose"]);
-    assert!(
-        !executor
-            .extra_args()
-            .iter()
-            .any(|arg| arg.chars().count() == 1)
-    );
+    assert!(!executor
+        .extra_args()
+        .iter()
+        .any(|arg| arg.chars().count() == 1));
 }
 
 #[cfg(windows)]
@@ -342,10 +376,8 @@ fn antigravity_resolution_honors_explicit_path() {
     };
     std::fs::write(&explicit, b"cli").unwrap();
 
-    let resolved = agentbridge::executor::antigravity::resolve_executable_in(
-        &explicit.to_string_lossy(),
-        &[],
-    );
+    let resolved =
+        agentbridge::executor::antigravity::resolve_executable_in(&explicit.to_string_lossy(), &[]);
     assert_eq!(resolved.as_deref(), Some(explicit.as_path()));
 }
 
@@ -488,7 +520,11 @@ async fn antigravity_start_passes_cli_args_and_proxy_env() {
 
     assert!(output.status.success(), "fake antigravity must exit 0");
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("--dangerously-skip-permissions"), "args: {text}");
+    assert!(text.contains("--output-format json"), "args: {text}");
+    assert!(
+        !text.contains("--dangerously-skip-permissions"),
+        "default must not bypass permissions: {text}"
+    );
     assert!(text.contains(" -p "), "args: {text}");
     assert!(
         !text.contains("-cli"),
@@ -510,12 +546,8 @@ async fn antigravity_start_without_proxy_resolves_none() {
     let fake = write_fake(dir.path());
     let config = Config::new(dir.path().to_path_buf());
 
-    let registry = ExecutorRegistry::from_config(
-        &config,
-        &[antigravity_definition(fake, None)],
-        &[],
-    )
-    .unwrap();
+    let registry =
+        ExecutorRegistry::from_config(&config, &[antigravity_definition(fake, None)], &[]).unwrap();
 
     assert!(registry.resolve_proxy_for("builtin-antigravity").is_none());
 
@@ -588,8 +620,12 @@ async fn routed_proxy_capture(kind: &str, def_id: &str, def_name: &str, dir: &Pa
         ExecutorRegistry::from_config(&config, &[def], &[default_proxy()]).unwrap(),
     );
     let workspace = Arc::new(
-        Workspace::open(dir, config.security.max_file_size, config.security.deny_sensitive_files)
-            .unwrap(),
+        Workspace::open(
+            dir,
+            config.security.max_file_size,
+            config.security.deny_sensitive_files,
+        )
+        .unwrap(),
     );
     let project = format!("{kind}-routing");
     let runtime = TaskRuntime::new(
@@ -623,8 +659,13 @@ async fn routed_proxy_capture(kind: &str, def_id: &str, def_name: &str, dir: &Pa
 #[tokio::test(flavor = "multi_thread")]
 async fn task_routing_injects_proxy_for_antigravity_kind() {
     let dir = TempDir::new().unwrap();
-    let captured =
-        routed_proxy_capture("antigravity", "builtin-antigravity", "Antigravity", dir.path()).await;
+    let captured = routed_proxy_capture(
+        "antigravity",
+        "builtin-antigravity",
+        "Antigravity",
+        dir.path(),
+    )
+    .await;
     assert!(
         captured.contains("proxy.example.com:8080"),
         "proxy env must reach the CLI when routed by antigravity kind: {captured:?}"
@@ -640,4 +681,199 @@ async fn task_routing_injects_proxy_for_opencode_kind() {
         captured.contains("proxy.example.com:8080"),
         "proxy env must reach the CLI when routed by opencode kind: {captured:?}"
     );
+}
+
+#[cfg(windows)]
+fn write_fake_runner(dir: &Path, stem: &str, output: &str, exit_code: i32) -> PathBuf {
+    let txt = dir.join(format!("{stem}-out.txt"));
+    std::fs::write(&txt, output).unwrap();
+    let script = dir.join(format!("fake-{stem}.cmd"));
+    let body = format!(
+        "@echo off\r\ntype \"{}\"\r\nexit /b {}\r\n",
+        txt.display(),
+        exit_code
+    );
+    std::fs::write(&script, body).unwrap();
+    script
+}
+
+#[cfg(not(windows))]
+fn write_fake_runner(dir: &Path, stem: &str, output: &str, exit_code: i32) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let txt = dir.join(format!("{stem}-out.txt"));
+    std::fs::write(&txt, output).unwrap();
+    let script = dir.join(format!("fake-{stem}"));
+    let body = format!("#!/bin/sh\ncat \"{}\"\nexit {}\n", txt.display(), exit_code);
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+async fn run_task_with_fake(
+    kind: &str,
+    fake_script: PathBuf,
+    dir: &Path,
+    plan: PlanInput,
+) -> agentbridge::state::BridgeState {
+    let config = Config::new(dir.to_path_buf());
+    let def = definition(&format!("builtin-{kind}"), kind, kind, fake_script, None);
+    let registry = shared_registry(ExecutorRegistry::from_config(&config, &[def], &[]).unwrap());
+    let workspace = Arc::new(
+        Workspace::open(
+            dir,
+            config.security.max_file_size,
+            config.security.deny_sensitive_files,
+        )
+        .unwrap(),
+    );
+    let project = format!("{kind}-test-run");
+    let runtime = TaskRuntime::new(
+        project.clone(),
+        workspace,
+        kind.to_string(),
+        registry,
+        ExecutorMode::Silent,
+        common::test_storage(),
+    )
+    .unwrap();
+
+    let req = StartTaskRequest {
+        project_name: project,
+        goal: "test goal".into(),
+        plan,
+        skills: Vec::new(),
+        executor: None,
+        continue_task_id: None,
+    };
+    runtime.start_task(req).await.unwrap();
+    runtime.wait().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_task_exit_zero_with_failed_status_records_failure() {
+    let dir = TempDir::new().unwrap();
+    let fake = write_fake_runner(
+        dir.path(),
+        "agy-failed-status",
+        r#"{"status":"ERROR","response":"Some compilation error"}"#,
+        0,
+    );
+    let plan = PlanInput {
+        actions: vec!["do work".into()],
+        tests: vec!["cargo test".into()],
+        success_criteria: "done".into(),
+    };
+    let state = run_task_with_fake("antigravity", fake, dir.path(), plan).await;
+    assert_eq!(
+        state.task_status,
+        Some(agentbridge::state::TaskStatus::Failed)
+    );
+    assert_eq!(state.status.as_deref(), Some("failed"));
+    assert!(state
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("expected SUCCESS"));
+    if let Some(ref tests) = state.tests {
+        assert_eq!(tests.status, "failed");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_task_exit_zero_with_invalid_json_records_failure() {
+    let dir = TempDir::new().unwrap();
+    let fake = write_fake_runner(
+        dir.path(),
+        "agy-invalid-json",
+        "Not a valid JSON output at all",
+        0,
+    );
+    let plan = PlanInput {
+        actions: vec!["do work".into()],
+        tests: vec!["cargo test".into()],
+        success_criteria: "done".into(),
+    };
+    let state = run_task_with_fake("antigravity", fake, dir.path(), plan).await;
+    assert_eq!(
+        state.task_status,
+        Some(agentbridge::state::TaskStatus::Failed)
+    );
+    assert_eq!(state.status.as_deref(), Some("failed"));
+    assert!(state.error.as_deref().unwrap_or("").contains("valid JSON"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_task_success_without_test_results_records_unverified() {
+    let dir = TempDir::new().unwrap();
+    let fake = write_fake_runner(
+        dir.path(),
+        "agy-no-tests",
+        r#"{"status":"SUCCESS","response":"Implementation finished successfully, no tests executed."}"#,
+        0,
+    );
+    let plan = PlanInput {
+        actions: vec!["do work".into()],
+        tests: vec!["cargo test".into()],
+        success_criteria: "done".into(),
+    };
+    let state = run_task_with_fake("antigravity", fake, dir.path(), plan).await;
+    assert_eq!(
+        state.task_status,
+        Some(agentbridge::state::TaskStatus::Executed)
+    );
+    assert_eq!(state.status.as_deref(), Some("success"));
+    let tests = state.tests.expect("tests should be recorded");
+    assert_eq!(tests.status, "unverified");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_task_read_only_zero_files_modified_succeeds() {
+    let dir = TempDir::new().unwrap();
+    let fake = write_fake_runner(
+        dir.path(),
+        "agy-read-only",
+        "{\"status\":\"SUCCESS\",\"response\":\"Inspection complete.\\ntest result: ok. 10 passed; 0 failed\"}",
+        0,
+    );
+    let plan = PlanInput {
+        actions: vec!["inspect files".into()],
+        tests: vec!["cargo test".into()],
+        success_criteria: "inspected".into(),
+    };
+    let state = run_task_with_fake("antigravity", fake, dir.path(), plan).await;
+    assert_eq!(
+        state.task_status,
+        Some(agentbridge::state::TaskStatus::Executed)
+    );
+    assert_eq!(state.status.as_deref(), Some("success"));
+    assert!(
+        state.changed_files.is_empty(),
+        "read-only task has zero changed files"
+    );
+    let tests = state.tests.expect("tests should be recorded");
+    assert_eq!(tests.status, "passed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_path_does_not_require_antigravity_json() {
+    let dir = TempDir::new().unwrap();
+    let fake = write_fake_runner(
+        dir.path(),
+        "opencode-text",
+        "Plain text output from OpenCode\ntest result: ok\n",
+        0,
+    );
+    let plan = PlanInput {
+        actions: vec!["opencode task".into()],
+        tests: vec!["cargo test".into()],
+        success_criteria: "done".into(),
+    };
+    let state = run_task_with_fake("opencode", fake, dir.path(), plan).await;
+    assert_eq!(
+        state.task_status,
+        Some(agentbridge::state::TaskStatus::Executed)
+    );
+    assert_eq!(state.status.as_deref(), Some("success"));
+    let tests = state.tests.expect("tests should be recorded");
+    assert_eq!(tests.status, "passed");
 }

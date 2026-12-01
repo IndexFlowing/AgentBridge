@@ -146,6 +146,7 @@ impl TaskRuntime {
             task_id.clone(),
             plan.clone(),
             cancel.clone(),
+            executor.kind().to_string(),
         );
         *guard = Some(ActiveTask {
             task_id,
@@ -260,6 +261,7 @@ impl TaskRuntime {
         task_id: String,
         plan: C2cPlan,
         cancel: CancellationToken,
+        executor_kind: String,
     ) -> tokio::task::JoinHandle<()> {
         let storage = self.storage.clone();
         let workspace = self.workspace.clone();
@@ -268,7 +270,7 @@ impl TaskRuntime {
         let mode = self.mode;
         tokio::spawn(async move {
             // 此处传入 &project_name
-            let res = run_spawned(child, cancel, mode, &project_name).await;
+            let res = run_spawned(child, cancel, mode, &project_name, &executor_kind).await;
             if process_is_alive(pid) {
                 let _ = kill_process_tree(pid);
             }
@@ -332,6 +334,84 @@ impl TaskRuntime {
         state.error = Some(err.to_string());
         state.summary = Some(err.to_string());
         state.updated_at = now;
+    }
+
+    /// 启动时任务状态安全收敛 (Reconciliation)：
+    /// 扫描持久化存储中仍处于非终态的任务，若当前进程已无法恢复执行，
+    /// 安全收敛为中断失败终态并记录明确原因；同时清理遗留的无效 PID 文件。
+    pub fn reconcile(&self) -> Result<usize, ExecutorError> {
+        if let Some(pid) = supervisor::read_pid(self.workspace.root()) {
+            let active_pid = self
+                .current
+                .try_lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|a| a.pid));
+            if Some(pid) != active_pid {
+                if process_is_alive(pid) {
+                    let _ = kill_process_tree(pid);
+                }
+                supervisor::clear_pid(self.workspace.root());
+            }
+        }
+
+        let mut states = self
+            .storage
+            .list_task_states(&self.project_name)
+            .map_err(|e| ExecutorError::Other(e.to_string()))?;
+        if states.is_empty() {
+            if let Ok(legacy) = self.storage.load_task_state(&self.project_name) {
+                if !legacy.is_empty() {
+                    states.push(legacy);
+                }
+            }
+        }
+
+        let active_id = self
+            .current
+            .try_lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.task_id.clone()));
+
+        let mut reconciled = 0;
+        let now = Utc::now();
+        for mut state in states {
+            if let Some(ref active) = active_id {
+                if state.task_id.as_deref() == Some(active.as_str()) {
+                    continue;
+                }
+            }
+
+            if !state.is_terminal() {
+                state.state = C2cState::Executed;
+                state.task_status = Some(TaskStatus::Failed);
+                state.status = Some("failed".into());
+                state.finished_at = Some(now);
+                state.exit_code = state.exit_code.or(Some(1));
+                let reason = "Task interrupted: process terminated or service restarted before completion.";
+                state.error = Some(reason.into());
+                state.summary = Some(reason.into());
+                if let Some(ref mut t) = state.tests {
+                    if t.status == "pending" {
+                        t.status = "failed".into();
+                        if t.summary.is_none() {
+                            t.summary = Some("Tests interrupted by service restart.".into());
+                        }
+                    }
+                }
+                state.updated_at = now;
+                self.persist(&state)?;
+                reconciled += 1;
+            }
+        }
+
+        if reconciled > 0 {
+            tracing::warn!(
+                "[{}] Reconciled {reconciled} dangling task(s) to interrupted/failed",
+                self.project_name
+            );
+        }
+
+        Ok(reconciled)
     }
 }
 

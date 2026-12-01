@@ -45,6 +45,19 @@ impl TaskStatus {
             Self::Executed | Self::Review | Self::Done => "success",
         }
     }
+
+    /// 判定是否为终态（不可再流转）
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Executed
+                | Self::Review
+                | Self::Done
+                | Self::Failed
+                | Self::Blocked
+                | Self::Cancelled
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -103,6 +116,57 @@ pub struct TaskRecord {
 pub type BridgeState = TaskRecord;
 
 impl TaskRecord {
+    pub fn is_empty(&self) -> bool {
+        let no_id = self
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .map_or(true, str::is_empty);
+        let no_goal = self
+            .goal
+            .as_deref()
+            .map(str::trim)
+            .map_or(true, str::is_empty);
+        no_id && no_goal && self.status.is_none() && self.task_status.is_none()
+    }
+
+    /// 判定当前任务记录是否处于终态
+    pub fn is_terminal(&self) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if let Some(status) = self.task_status {
+            return status.is_terminal();
+        }
+        if let Some(ref s) = self.status {
+            let s = s.trim().to_ascii_lowercase();
+            if matches!(
+                s.as_str(),
+                "success"
+                    | "executed"
+                    | "done"
+                    | "review"
+                    | "failed"
+                    | "cancelled"
+                    | "blocked"
+                    | "interrupted"
+            ) {
+                return true;
+            }
+            if matches!(s.as_str(), "running" | "planned" | "pending" | "created") {
+                return false;
+            }
+        }
+        matches!(
+            self.state,
+            C2cState::Executed
+                | C2cState::Review
+                | C2cState::Done
+                | C2cState::Blocked
+                | C2cState::Cancelled
+        )
+    }
+
     pub fn to_c2c(&self, extra_notes: Option<&str>) -> C2cMessage {
         let changed = if self.changed_files.is_empty() {
             None
