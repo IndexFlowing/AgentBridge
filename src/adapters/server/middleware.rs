@@ -10,7 +10,7 @@ pub async fn mcp_diagnostics_layer(mut req: Request, next: Next) -> Response {
     let path = uri.path().to_string();
     let is_mcp = path.starts_with("/mcp");
 
-    // 1. 兼容 Gemini Web 等客户端对 /mcp 发起的 HEAD 探活（此时已通过 mcp_auth_middleware）
+    // 1. 兼容 Gemini Web 对 /mcp 发起的 HEAD 探活（此时已通过 mcp_auth_middleware）
     if is_mcp && method == Method::HEAD {
         eprintln!("[MCP-Gateway] ──> HEAD {} => 200 OK", path);
         return Response::builder()
@@ -50,6 +50,12 @@ pub async fn mcp_diagnostics_layer(mut req: Request, next: Next) -> Response {
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
+
+    // 3. 无状态模式下剥离客户端可能缓存的旧 Mcp-Session-Id，避免跨实例/重启后的陈旧头干扰
+    if is_mcp && session_id.is_some() {
+        req.headers_mut().remove("mcp-session-id");
+    }
+
     let host = req
         .headers()
         .get("host")
@@ -73,21 +79,15 @@ pub async fn mcp_diagnostics_layer(mut req: Request, next: Next) -> Response {
         let req_bytes = to_bytes(body, 1024 * 1024).await.unwrap_or_default();
         let req_preview: String = String::from_utf8_lossy(&req_bytes)
             .chars()
-            .take(800)
+            .take(500)
             .collect();
         eprintln!(
-            "[MCP-Gateway] ──> POST {} | Host: {} | ProtoVer: {} | Session: {:?} | Auth: {:?}",
-            path, host, proto_ver, session_id, auth
+            "[MCP-Gateway] ──> POST {} | Host: {} | ProtoVer: {} | Auth: {:?}",
+            path, host, proto_ver, auth
         );
         eprintln!("[MCP-Gateway] ──> REQ BODY: {}", req_preview);
         Request::from_parts(parts, Body::from(req_bytes))
     } else {
-        if is_mcp && method != Method::GET {
-            eprintln!(
-                "[MCP-Gateway] ──> {} {} | Host: {} | Session: {:?} | Auth: {:?}",
-                method, path, host, session_id, auth
-            );
-        }
         req
     };
 
@@ -103,33 +103,7 @@ pub async fn mcp_diagnostics_layer(mut req: Request, next: Next) -> Response {
         );
     }
 
-    // 核心会话自愈与死循环终结
-    if is_mcp && status == StatusCode::NOT_FOUND && session_id.is_some() {
-        if method == Method::GET {
-            return Response::builder()
-                .status(StatusCode::NO_CONTENT)
-                .body(Body::empty())
-                .unwrap_or(response);
-        } else {
-            eprintln!(
-                "[MCP-Gateway] ⚠️ 拦截到失效 Session 的 POST 请求: {:?} => 安全降级",
-                session_id
-            );
-            let safe_json = serde_json::json!({
-                "jsonrpc": "2.0",
-                "error": { "code": -32000, "message": "AgentBridge service restarted. The previous session has ended. Please refresh." }
-            });
-            return Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(safe_json.to_string()))
-                .unwrap_or(response);
-        }
-    }
-
-    // 3. 修复 rmcp 在 session 模式下无视 json_response(true) 并发送空 data: priming 帧的问题：
-    //    将单条 JSON-RPC 的 SSE 响应转为纯净的 application/json（同时保留 Mcp-Session-Id），
-    //    避免 Gemini 解析空 SSE priming 事件时直接断开。
+    // 4. 兜底清理：若 rmcp 在 POST 响应中仍返回带空 priming 帧的 SSE，转为干净的 application/json
     if is_mcp && method == Method::POST {
         let (mut res_parts, res_body) = response.into_parts();
         let res_bytes = to_bytes(res_body, 4 * 1024 * 1024)
@@ -156,7 +130,6 @@ pub async fn mcp_diagnostics_layer(mut req: Request, next: Next) -> Response {
                 res_parts.headers.remove(header::TRANSFER_ENCODING);
                 events[0].clone().into_bytes()
             } else if !events.is_empty() {
-                // 多事件或纯 SSE 客户端：仅剔除空的 priming 帧
                 let cleaned: String = events.into_iter().map(|e| format!("data: {e}\n\n")).collect();
                 res_parts.headers.remove(header::CONTENT_LENGTH);
                 res_parts.headers.remove(header::TRANSFER_ENCODING);
@@ -174,19 +147,13 @@ pub async fn mcp_diagnostics_layer(mut req: Request, next: Next) -> Response {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("-")
             .to_string();
-        let res_sid = res_parts
-            .headers
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("-")
-            .to_string();
         let res_preview: String = String::from_utf8_lossy(&final_bytes)
             .chars()
-            .take(1200)
+            .take(500)
             .collect();
         eprintln!(
-            "[MCP-Gateway] <-- POST {} => Status: {} ({:?}) | Content-Type: {} | Res-Session: {}",
-            path, status, elapsed, res_ct, res_sid
+            "[MCP-Gateway] <-- POST {} => Status: {} ({:?}) | Content-Type: {}",
+            path, status, elapsed, res_ct
         );
         eprintln!("[MCP-Gateway] <-- RES BODY: {}", res_preview);
         return Response::from_parts(res_parts, Body::from(final_bytes));
@@ -202,7 +169,6 @@ pub async fn mcp_diagnostics_layer(mut req: Request, next: Next) -> Response {
     response
 }
 
-/// 按 W3C SSE 规范提取非空 data 事件，自动过滤 rmcp 发出的空 priming 事件（data: \nid: 0\nretry: 3000）
 fn extract_sse_events(raw: &str) -> Vec<String> {
     let normalized = raw.replace("\r\n", "\n");
     let mut events = Vec::new();

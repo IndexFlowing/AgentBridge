@@ -227,14 +227,17 @@ pub fn build_router(core: Arc<AppCore>, oauth: Arc<OauthServer>, allow_any_host:
         oauth: oauth.clone(),
         listen_base,
     };
+    // 无状态模式 + JSON 响应：彻底避免 Gemini/ChatGPT 跨实例或重启后的 Session 失效卡死
     let mut http_config = StreamableHttpServerConfig::default().with_json_response(true);
+    http_config = http_config.with_legacy_session_mode(false);
     if allow_any_host {
         http_config = http_config.disable_allowed_hosts();
     }
 
-    let mcp_core = core.clone();
+    // 共享同一个 AgentBridgeMcp（内部持有 Arc<Mutex<String>>），保证无状态模式下 switch_project 依然生效
+    let mcp_handler = AgentBridgeMcp::new(core.clone());
     let service = StreamableHttpService::new(
-        move || Ok(AgentBridgeMcp::new(mcp_core.clone())),
+        move || Ok(mcp_handler.clone()),
         LocalSessionManager::default().into(),
         http_config,
     );
