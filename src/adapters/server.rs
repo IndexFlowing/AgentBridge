@@ -247,6 +247,7 @@ pub fn build_router(core: Arc<AppCore>, oauth: Arc<OauthServer>, allow_any_host:
             Method::DELETE,
             Method::OPTIONS,
             Method::PUT,
+            Method::HEAD,
         ])
         .allow_headers([
             header::CONTENT_TYPE,

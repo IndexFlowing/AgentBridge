@@ -30,7 +30,7 @@ pub struct ConnectedClientInfo {
 
 #[derive(Clone)]
 pub struct OauthServer {
-    db: Arc<Storage>, // <--- 原先的 Memory 变成了纯净的 SQLite 连接
+    db: Arc<Storage>,
     guard: Arc<Mutex<BruteForceGuard>>,
     admin_password: String,
     password_generated: bool,
@@ -40,7 +40,7 @@ pub struct OauthServer {
 
 impl OauthServer {
     pub fn new(settings: OauthSettings, db: Arc<Storage>) -> Self {
-        // 自动注册配置中给定的静态 Client (如果存在的话)
+        // 自动注册/更新配置中给定的静态 Client (如果存在的话)
         if let Some(id) = settings
             .client_id
             .as_ref()
@@ -58,7 +58,7 @@ impl OauthServer {
                 client_name: "AgentBridge Local Config".into(),
                 redirect_uris: Vec::new(),
                 token_endpoint_auth_method: if secret.is_some() {
-                    "client_secret_post".into()
+                    "client_secret_basic".into()
                 } else {
                     "none".into()
                 },
@@ -98,21 +98,36 @@ impl OauthServer {
     pub fn authorization_server_metadata(&self, issuer: &str) -> serde_json::Value {
         let issuer = issuer.trim_end_matches('/');
         serde_json::json!({
-            "issuer": issuer, "authorization_endpoint": format!("{issuer}/oauth/authorize"),
-            "token_endpoint": format!("{issuer}/oauth/token"), "registration_endpoint": format!("{issuer}/oauth/register"),
-            "revocation_endpoint": format!("{issuer}/oauth/revoke"), "scopes_supported": SCOPES_SUPPORTED,
-            "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
-            "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+            "token_endpoint": format!("{issuer}/oauth/token"),
+            "registration_endpoint": format!("{issuer}/oauth/register"),
+            "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+            "scopes_supported": SCOPES_SUPPORTED,
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": [
+                "none",
+                "client_secret_post",
+                "client_secret_basic"
+            ],
         })
     }
 
     pub fn protected_resource_metadata(&self, issuer: &str) -> serde_json::Value {
-        serde_json::json!({ "resource": format!("{}/mcp", issuer.trim_end_matches('/')), "authorization_servers": [issuer.trim_end_matches('/')], "bearer_methods_supported": ["header"], "scopes_supported": SCOPES_SUPPORTED })
+        let issuer = issuer.trim_end_matches('/');
+        serde_json::json!({
+            "resource": format!("{issuer}/mcp"),
+            "authorization_servers": [issuer],
+            "bearer_methods_supported": ["header"],
+            "scopes_supported": SCOPES_SUPPORTED,
+        })
     }
 
     pub fn www_authenticate(&self, issuer: &str) -> axum::http::HeaderValue {
         let val = format!(
-            r#"Bearer realm="mcp", resource_metadata="{}/.well-known/oauth-protected-resource""#,
+            r#"Bearer realm="mcp", resource_metadata="{}/.well-known/oauth-protected-resource/mcp", scope="mcp:read mcp:write""#,
             issuer.trim_end_matches('/')
         );
         axum::http::HeaderValue::from_str(&val)
@@ -169,21 +184,6 @@ impl OauthServer {
                 "redirect_uri must be https or loopback http".into(),
             ));
         }
-        if req.code_challenge_method.as_deref().unwrap_or("") != "S256" {
-            return Err(self.redirect_or(
-                req,
-                "invalid_request",
-                "code_challenge_method must be S256",
-            ));
-        }
-        let challenge = req
-            .code_challenge
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| s.len() >= 43)
-            .ok_or_else(|| {
-                self.redirect_or(req, "invalid_request", "code_challenge is required")
-            })?;
 
         let client = self
             .db
@@ -195,6 +195,41 @@ impl OauthServer {
             ));
         }
 
+        // 公开客户端（无 secret）强制 PKCE S256；机密客户端仅在携带 code_challenge 时校验 PKCE
+        let is_public_client = client.client_secret.is_none();
+        let challenge = match req
+            .code_challenge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(c) => {
+                if req.code_challenge_method.as_deref().unwrap_or("") != "S256" {
+                    return Err(self.redirect_or(
+                        req,
+                        "invalid_request",
+                        "code_challenge_method must be S256",
+                    ));
+                }
+                if c.len() < 43 {
+                    return Err(self.redirect_or(
+                        req,
+                        "invalid_request",
+                        "code_challenge is invalid",
+                    ));
+                }
+                c.to_string()
+            }
+            None if is_public_client => {
+                return Err(self.redirect_or(
+                    req,
+                    "invalid_request",
+                    "code_challenge is required",
+                ));
+            }
+            None => String::new(),
+        };
+
         let request_id = random_token("abq_");
         self.db
             .insert_oauth_pending(
@@ -203,7 +238,7 @@ impl OauthServer {
                     client_id: client.client_id,
                     redirect_uri: redirect_uri.to_string(),
                     state: req.state.clone(),
-                    code_challenge: challenge.to_string(),
+                    code_challenge: challenge,
                     scope: normalize_scope(req.scope.as_deref()),
                     resource: req.resource.clone(),
                     expires_at: unix_now() + PENDING_TTL,
@@ -324,11 +359,6 @@ impl OauthServer {
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| OauthError::InvalidRequest("code required".into()))?;
-                let verifier = req
-                    .code_verifier
-                    .as_deref()
-                    .filter(|s| (43..=128).contains(&s.len()))
-                    .ok_or_else(|| OauthError::InvalidRequest("verifier required".into()))?;
                 let redirect_uri = req
                     .redirect_uri
                     .as_deref()
@@ -348,8 +378,15 @@ impl OauthServer {
                 if issued.redirect_uri.trim_end_matches('/') != redirect_uri.trim_end_matches('/') {
                     return Err(OauthError::InvalidGrant("uri mismatch".into()));
                 }
-                if pkce_challenge(verifier) != issued.code_challenge {
-                    return Err(OauthError::InvalidGrant("PKCE failed".into()));
+                if !issued.code_challenge.is_empty() || client.client_secret.is_none() {
+                    let verifier = req
+                        .code_verifier
+                        .as_deref()
+                        .filter(|s| (43..=128).contains(&s.len()))
+                        .ok_or_else(|| OauthError::InvalidRequest("verifier required".into()))?;
+                    if pkce_challenge(verifier) != issued.code_challenge {
+                        return Err(OauthError::InvalidGrant("PKCE failed".into()));
+                    }
                 }
 
                 Ok(self.issue_tokens(&client.client_id, &issued.scope))
@@ -363,7 +400,7 @@ impl OauthServer {
                 let client = self.authenticate_client(&req)?;
                 let issued = self
                     .db
-                    .take_refresh_token(refresh)
+                    .get_refresh_token(refresh)
                     .ok_or_else(|| OauthError::InvalidGrant("invalid refresh".into()))?;
                 if issued.expires_at <= unix_now() {
                     return Err(OauthError::InvalidGrant("refresh expired".into()));
@@ -372,7 +409,24 @@ impl OauthServer {
                     return Err(OauthError::InvalidGrant("client mismatch".into()));
                 }
 
-                Ok(self.issue_tokens(&client.client_id, &issued.scope))
+                // 兼容 Gemini Connected Apps：刷新时不轮换 refresh_token，只签发新 access_token 并续期
+                let now = unix_now();
+                let access = random_token("abt_");
+                let new_access = IssuedToken {
+                    client_id: client.client_id.clone(),
+                    scope: issued.scope.clone(),
+                    expires_at: now + ACCESS_TTL,
+                };
+                let _ = self.db.insert_access_token(&access, &new_access);
+                let _ = self.db.extend_refresh_token(refresh, now + REFRESH_TTL);
+
+                Ok(TokenResponse {
+                    access_token: access,
+                    token_type: "Bearer".into(),
+                    expires_in: ACCESS_TTL,
+                    refresh_token: refresh.to_string(),
+                    scope: issued.scope,
+                })
             }
             other => Err(OauthError::InvalidRequest(format!(
                 "unsupported grant_type: {other}"

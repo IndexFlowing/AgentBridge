@@ -63,7 +63,8 @@ pub async fn mcp_auth_middleware(
     let token = extract_bearer(req.headers());
     let valid = token.is_some_and(|t| state.oauth.validate_bearer(t));
     eprintln!(
-        "[OAuth-MCP] 拦截检查: path={}, token={:?}, valid={}",
+        "[OAuth-MCP] 拦截检查: method={}, path={}, token={:?}, valid={}",
+        req.method(),
         req.uri().path(),
         token.map(|t| &t[..t.len().min(12)]),
         valid
@@ -92,11 +93,21 @@ fn unauthorized(oauth: &OauthServer, origin: &str) -> Response {
 
 async fn protected_resource(State(state): State<AuthHttpState>, req: Request) -> Response {
     let origin = public_origin(req.headers(), &state.listen_base);
+    eprintln!(
+        "[OAuth Discovery] GET {} => origin={}",
+        req.uri().path(),
+        origin
+    );
     json_meta(state.oauth.protected_resource_metadata(&origin))
 }
 
 async fn authorization_server(State(state): State<AuthHttpState>, req: Request) -> Response {
     let origin = public_origin(req.headers(), &state.listen_base);
+    eprintln!(
+        "[OAuth Discovery] GET {} => origin={}",
+        req.uri().path(),
+        origin
+    );
     json_meta(state.oauth.authorization_server_metadata(&origin))
 }
 
@@ -118,7 +129,7 @@ async fn authorize_get(
                 .client_id
                 .as_deref()
                 .map(|id| state.oauth.get_client_name(id))
-                .unwrap_or_else(|| "ChatGPT".to_string());
+                .unwrap_or_else(|| "MCP Client".to_string());
             Html(consent_page(&request_id, &client, query.scope.as_deref())).into_response()
         }
         Err(OauthError::Redirect(url)) => {
@@ -242,14 +253,14 @@ async fn register_post(
     Json(body): Json<RegisterRequest>,
 ) -> Response {
     eprintln!(
-        "[OAuth POST /register] 收到动态注册: client_name={:?}, redirect_uris={:?}",
-        body.client_name, body.redirect_uris
+        "[OAuth POST /register] 收到动态注册: client_name={:?}, auth_method={:?}, redirect_uris={:?}",
+        body.client_name, body.token_endpoint_auth_method, body.redirect_uris
     );
     match state.oauth.register_client(body) {
         Ok(resp) => {
             eprintln!(
-                "[OAuth POST /register] ✅ 注册成功: client_id={}",
-                resp.client_id
+                "[OAuth POST /register] ✅ 注册成功: client_id={}, auth_method={}",
+                resp.client_id, resp.token_endpoint_auth_method
             );
             (StatusCode::CREATED, Json(resp)).into_response()
         }
@@ -313,12 +324,47 @@ fn apply_basic_auth(headers: &HeaderMap, req: &mut TokenRequest) {
     };
     if let Some((id, secret)) = pair.split_once(':') {
         if req.client_id.is_none() {
-            req.client_id = Some(id.to_string());
+            req.client_id = Some(percent_decode(id));
         }
         if req.client_secret.is_none() {
-            req.client_secret = Some(secret.to_string());
+            req.client_secret = Some(percent_decode(secret));
         }
     }
+}
+
+/// RFC 6749 §2.3.1: HTTP Basic Auth 中的 client_id / client_secret 使用 form-urlencoded 编码
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Ok(hex), Some(val)) = (
+                    std::str::from_utf8(&bytes[i + 1..i + 3]),
+                    std::str::from_utf8(&bytes[i + 1..i + 3])
+                        .ok()
+                        .and_then(|s| u8::from_str_radix(s, 16).ok()),
+                ) {
+                    let _ = hex;
+                    out.push(val);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn json_meta(value: serde_json::Value) -> Response {
@@ -390,8 +436,11 @@ pub fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn is_loopback_host(host: &str) -> bool {
+    if host.starts_with("[::1]") {
+        return true;
+    }
     let host = host.split(':').next().unwrap_or(host);
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 fn header_csv<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {

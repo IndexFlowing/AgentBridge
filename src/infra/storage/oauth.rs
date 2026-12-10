@@ -24,8 +24,20 @@ impl Storage {
     pub fn insert_oauth_client(&self, client: &RegisteredClient) -> anyhow::Result<()> {
         let uris = serde_json::to_string(&client.redirect_uris).unwrap_or_else(|_| "[]".into());
         self.pool.get()?.execute(
-            "INSERT INTO oauth_clients (client_id, client_secret, client_name, redirect_uris, auth_method) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![client.client_id, client.client_secret, client.client_name, uris, client.token_endpoint_auth_method],
+            "INSERT INTO oauth_clients (client_id, client_secret, client_name, redirect_uris, auth_method)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(client_id) DO UPDATE SET
+                client_secret = excluded.client_secret,
+                client_name = excluded.client_name,
+                redirect_uris = excluded.redirect_uris,
+                auth_method = excluded.auth_method",
+            rusqlite::params![
+                client.client_id,
+                client.client_secret,
+                client.client_name,
+                uris,
+                client.token_endpoint_auth_method
+            ],
         )?;
         Ok(())
     }
@@ -81,8 +93,22 @@ impl Storage {
         refresh_expires: u64,
     ) -> anyhow::Result<()> {
         let conn = self.pool.get()?;
-        conn.execute("INSERT INTO oauth_access (token, client_id, scope, expires_at) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![access, t.client_id, t.scope, t.expires_at])?;
-        conn.execute("INSERT INTO oauth_refresh (token, client_id, scope, expires_at) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![refresh, t.client_id, t.scope, refresh_expires])?;
+        conn.execute(
+            "INSERT INTO oauth_access (token, client_id, scope, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![access, t.client_id, t.scope, t.expires_at],
+        )?;
+        conn.execute(
+            "INSERT INTO oauth_refresh (token, client_id, scope, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![refresh, t.client_id, t.scope, refresh_expires],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_access_token(&self, access: &str, t: &IssuedToken) -> anyhow::Result<()> {
+        self.pool.get()?.execute(
+            "INSERT INTO oauth_access (token, client_id, scope, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![access, t.client_id, t.scope, t.expires_at],
+        )?;
         Ok(())
     }
 
@@ -101,6 +127,31 @@ impl Storage {
             .is_some()
     }
 
+    pub fn get_refresh_token(&self, token: &str) -> Option<IssuedToken> {
+        let conn = self.pool.get().ok()?;
+        conn.query_row(
+            "SELECT client_id, scope, expires_at FROM oauth_refresh WHERE token = ?1",
+            [token],
+            |row| {
+                Ok(IssuedToken {
+                    client_id: row.get(0)?,
+                    scope: row.get(1)?,
+                    expires_at: row.get(2)?,
+                })
+            },
+        )
+        .ok()
+    }
+
+    pub fn extend_refresh_token(&self, token: &str, expires_at: u64) -> anyhow::Result<()> {
+        self.pool.get()?.execute(
+            "UPDATE oauth_refresh SET expires_at = ?1 WHERE token = ?2",
+            rusqlite::params![expires_at, token],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
     pub fn take_refresh_token(&self, token: &str) -> Option<IssuedToken> {
         let conn = self.pool.get().ok()?;
         let t = conn

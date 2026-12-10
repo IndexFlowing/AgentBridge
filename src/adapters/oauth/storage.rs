@@ -16,7 +16,47 @@ impl RegisteredClient {
         if self.redirect_uris.is_empty() {
             return is_allowed_redirect(uri);
         }
-        self.redirect_uris.iter().any(|u| u == uri)
+        self.redirect_uris.iter().any(|u| {
+            u == uri
+                || u.trim_end_matches('/') == uri.trim_end_matches('/')
+                || wildcard_redirect_matches(u, uri)
+                || loopback_redirect_matches(u, uri)
+        })
+    }
+}
+
+fn wildcard_redirect_matches(registered: &str, requested: &str) -> bool {
+    if let Some(prefix) = registered.strip_suffix('*') {
+        is_allowed_redirect(requested) && requested.starts_with(prefix)
+    } else {
+        false
+    }
+}
+
+/// RFC 8252 §7.3: 本机回环回调允许动态端口（如 Gemini CLI 每次使用随机 localhost 端口）
+fn loopback_redirect_matches(registered: &str, requested: &str) -> bool {
+    fn split_loopback(uri: &str) -> Option<(&str, &str)> {
+        let rest = uri.strip_prefix("http://")?;
+        let (authority, path) = match rest.find(['/', '?', '#']) {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let host = if authority.starts_with('[') {
+            let end = authority.find(']')?;
+            &authority[..=end]
+        } else {
+            authority.split(':').next()?
+        };
+        if matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+            Some((host, path.trim_end_matches('/')))
+        } else {
+            None
+        }
+    }
+
+    match (split_loopback(registered), split_loopback(requested)) {
+        (Some((h1, p1)), Some((h2, p2))) => h1 == h2 && p1 == p2,
+        _ => false,
     }
 }
 
